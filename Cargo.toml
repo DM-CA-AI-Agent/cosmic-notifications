@@ -14,8 +14,8 @@ cosmic-panel-config = { git = "https://github.com/pop-os/cosmic-panel" }
 cosmic-config = { git = "https://github.com/pop-os/libcosmic", default-features = false }
 cosmic-gpui = { path = "../cosmic-gpui" }
 futures = "0.3"
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "5227acc0561f2b76e280cfac6ac22660869da402" }
-gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "5227acc0561f2b76e280cfac6ac22660869da402", features = [
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "97b6cb80474768c4e098fa411044273af9f16a40" }
+gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "97b6cb80474768c4e098fa411044273af9f16a40", features = [
     "font-kit",
     "wayland",
 ] }
@@ -48,4 +48,4 @@ opt-level = "s"
 lto = "thin"
 
 [dev-dependencies]
-gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "5227acc0561f2b76e280cfac6ac22660869da402", features = ["test-support"] }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "97b6cb80474768c4e098fa411044273af9f16a40", features = ["test-support"] }
