@@ -1,6 +1,6 @@
 use fast_image_resize as fr;
 use std::str::FromStr;
-use zbus::zvariant::{Signature, Structure};
+use zbus::{Signature, Structure};
 pub struct ImageData {
     pub width: u32,
     pub height: u32,

@@ -1,7 +1,10 @@
+// The applet's signal carries all the arguments of `Notify`.
+#![allow(clippy::too_many_arguments)]
+
 use std::{
     collections::HashMap,
     os::{
-        fd::{BorrowedFd, IntoRawFd, RawFd},
+        fd::{BorrowedFd, RawFd},
         unix::net::UnixStream,
     },
 };
@@ -15,7 +18,6 @@ use super::notifications::Input;
 
 use anyhow::{Result, bail};
 use cosmic_notifications_config::DAEMON_NOTIFICATIONS_FD;
-use std::os::unix::io::FromRawFd;
 
 pub async fn setup_panel_conn(tx: Sender<Input>) -> Result<Connection> {
     let socket = setup_panel_socket()?;
@@ -108,10 +110,9 @@ impl NotificationsSocket {
             info!("Sent applet connection");
         });
 
-        let raw = theirs.into_raw_fd();
         info!("Sending fd to applet");
 
-        Ok(unsafe { zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from_raw_fd(raw)) })
+        Ok(zbus::OwnedFd::from(std::os::fd::OwnedFd::from(theirs)))
     }
 }
 
@@ -130,7 +131,7 @@ impl NotificationsApplet {
         summary: &str,
         body: &str,
         actions: Vec<&str>,
-        hints: HashMap<&str, zbus::zvariant::Value<'_>>,
+        hints: HashMap<&str, zbus::Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<()>;
 

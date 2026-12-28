@@ -5,7 +5,6 @@ pub use image::*;
 
 pub mod markup;
 
-use cosmic::widget::{Icon, icon};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap, convert::Infallible, fmt, path::PathBuf, str::FromStr, time::SystemTime,
@@ -34,11 +33,13 @@ impl Notification {
         summary: &str,
         body: &str,
         actions: Vec<&str>,
-        hints: HashMap<&str, zbus::zvariant::Value<'_>>,
+        hints: HashMap<&str, zbus::Variant<'_>>,
         expire_timeout: i32,
     ) -> Self {
         let actions = actions
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|a| (a[0].parse().unwrap(), a[1].to_string()))
             .collect();
 
@@ -67,7 +68,7 @@ impl Notification {
                     )
                 }),
                 "image-data" | "image_data" | "icon_data" => match v {
-                    zbus::zvariant::Value::Structure(v) => match ImageData::try_from(v) {
+                    zbus::Variant::Structure(v) => match ImageData::try_from(v) {
                         Ok(mut image) => Some({
                             image = image.into_rgba();
                             Hint::Image(Image::Data {
@@ -141,36 +142,48 @@ impl Notification {
         })
     }
 
-    pub fn notification_icon(&self) -> Option<Icon> {
+    /// What to show as the notification's icon: its own image if it has one,
+    /// otherwise the application's.
+    pub fn icon_source(&self) -> Option<IconSource<'_>> {
         match self.image() {
-            Some(Image::File(path)) => Some(icon::from_path(PathBuf::from(path)).icon()),
-            Some(Image::Name(name)) => Some(icon::from_name(name.as_str()).icon()),
+            Some(Image::File(path)) => Some(IconSource::Path(path.clone())),
+            Some(Image::Name(name)) => Some(IconSource::Name(name)),
             Some(Image::Data {
                 width,
                 height,
                 data,
-            }) => Some(icon::from_raster_pixels(*width, *height, data.clone()).icon()),
-            None => {
-                if !self.app_icon.is_empty() {
-                    // Handle file:// URLs in app_icon
-                    if self.app_icon.starts_with("file://")
-                        && let Ok(url) = url::Url::parse(&self.app_icon)
-                        && let Ok(path) = url.to_file_path()
-                    {
-                        return Some(icon::from_path(path).icon());
-                    }
-                    // Otherwise treat as icon name
-                    Some(icon::from_name(self.app_icon.as_str()).icon())
-                } else {
-                    None
-                }
-            }
+            }) => Some(IconSource::Rgba {
+                width: *width,
+                height: *height,
+                data,
+            }),
+            None if self.app_icon.is_empty() => None,
+            // A `file://` URL, or else an icon name.
+            None => Some(
+                url::Url::parse(&self.app_icon)
+                    .ok()
+                    .filter(|url| url.scheme() == "file")
+                    .and_then(|url| url.to_file_path().ok())
+                    .map_or(IconSource::Name(&self.app_icon), IconSource::Path),
+            ),
         }
     }
 
     pub fn duration_since(&self) -> Option<std::time::Duration> {
         SystemTime::now().duration_since(self.time).ok()
     }
+}
+
+/// Where a notification's icon comes from. See [`Notification::icon_source`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IconSource<'a> {
+    Name(&'a str),
+    Path(PathBuf),
+    Rgba {
+        width: u32,
+        height: u32,
+        data: &'a [u8],
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
