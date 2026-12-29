@@ -1,18 +1,9 @@
 use crate::{config::VERSION, subscriptions::applet};
-use cosmic::iced::{
-    Subscription,
-    futures::{self, SinkExt},
-    stream,
-};
 use cosmic_notifications_util::{ActionId, CloseReason, Notification};
-use futures::channel::mpsc;
-use std::{collections::HashMap, fmt::Debug, num::NonZeroU32};
-use tokio::{
-    sync::{
-        Mutex,
-        mpsc::{Receiver, Sender, channel},
-    },
-    task::JoinHandle,
+use std::{collections::HashMap, num::NonZeroU32};
+use tokio::sync::{
+    Mutex,
+    mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel},
 };
 use tracing::error;
 
@@ -22,261 +13,136 @@ use zbus::{
 
 use super::applet::NotificationsApplet;
 
+const PATH: &str = "/org/freedesktop/Notifications";
+
+/// What the D-Bus servers received.
 #[derive(Debug)]
-pub struct Conns {
-    notifications: Connection,
-    pub tx: Sender<Input>,
-    rx: Receiver<Input>,
-    _panel: Option<Connection>,
-}
-
-impl Conns {
-    pub async fn new() -> zbus::Result<Self> {
-        let (tx, rx) = channel(100);
-        let panel = match applet::setup_panel_conn(tx.clone()).await {
-            Ok(conn) => Some(conn),
-            Err(err) => {
-                error!("Failed to setup panel dbus server {}", err.to_string());
-                None
-            }
-        };
-
-        for _ in 0..5 {
-            if let Ok(conn) = ConnectionBuilder::session()
-                .name("org.freedesktop.Notifications")
-                .serve_at(
-                    "/org/freedesktop/Notifications",
-                    Notifications(
-                        tx.clone(),
-                        Mutex::new(NonZeroU32::new(1).unwrap()),
-                        Mutex::new(Vec::new()),
-                    ),
-                )
-                .build()
-                .await
-            {
-                return Ok(Self {
-                    tx,
-                    notifications: conn,
-                    rx,
-                    _panel: panel,
-                });
-            } else {
-                error!("Failed to create connection at /org/freedesktop/Notifications");
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            }
-        }
-
-        Err(zbus::Error::Failure(
-            "Failed to create the dbus server".to_string(),
-        ))
-    }
-}
-
-struct Start;
-struct Waiting;
-
-struct Machine<S> {
-    conns: Option<Conns>,
-    output: mpsc::Sender<Event>,
-    marker: core::marker::PhantomData<S>,
-}
-
-impl<S> Machine<S> {
-    pub fn new(conns: Option<Conns>, output: mpsc::Sender<Event>) -> Self {
-        Self {
-            conns,
-            output,
-            marker: core::marker::PhantomData,
-        }
-    }
-
-    pub fn transition<Next>(self) -> Machine<Next> {
-        Machine::<Next> {
-            conns: self.conns,
-            output: self.output,
-            marker: core::marker::PhantomData,
-        }
-    }
-}
-
-impl Machine<Start> {
-    pub async fn exec(mut self) -> Result<(Machine<Waiting>, Conns), ()> {
-        let handle: JoinHandle<zbus::Result<_>> = tokio::spawn(async move {
-            let conns = Conns::new().await?;
-            Ok(conns)
-        });
-
-        match handle.await {
-            Ok(Ok(conns)) => {
-                _ = self.output.send(Event::Ready(conns.tx.clone())).await;
-                Ok((self.transition::<Waiting>(), conns))
-            }
-            Ok(Err(err)) => {
-                error!("Failed to create connection {}", err);
-                Err(())
-            }
-            Err(err) => {
-                error!("Failed to create connection {}", err);
-                Err(())
-            }
-        }
-    }
-}
-
-impl Machine<Waiting> {
-    pub async fn exec(mut self, mut conns: Conns) {
-        loop {
-            if let Some(next) = conns.rx.recv().await {
-                match next {
-                    Input::Activated { token, id, action } => {
-                        let object_server = conns.notifications.object_server();
-                        let Ok(iface_ref) = object_server
-                            .interface::<_, Notifications>("/org/freedesktop/Notifications")
-                            .await
-                        else {
-                            continue;
-                        };
-
-                        if let Err(err) =
-                            Notifications::activation_token(iface_ref.signal_emitter(), id, &token)
-                                .await
-                        {
-                            error!("Failed to signal notification with token {}", err);
-                        }
-
-                        if let Err(err) =
-                            Notifications::action_invoked(iface_ref.signal_emitter(), id, &action)
-                                .await
-                        {
-                            error!("Failed to signal activated notification {}", err);
-                        }
-                        tracing::trace!("Activated application");
-                    }
-                    Input::Closed(id, reason) => {
-                        let object_server = conns.notifications.object_server();
-                        if let Ok(iface_ref) = object_server
-                            .interface::<_, Notifications>("/org/freedesktop/Notifications")
-                            .await
-                        {
-                            _ = Notifications::notification_closed(
-                                iface_ref.signal_emitter(),
-                                id,
-                                reason as u32,
-                            )
-                            .await;
-                        }
-                    }
-                    Input::Notification(notification) => {
-                        _ = self.output.send(Event::Notification(notification)).await;
-                    }
-                    Input::Replace(notification) => {
-                        _ = self.output.send(Event::Replace(notification)).await;
-                    }
-                    Input::CloseNotification(id) => {
-                        _ = self.output.send(Event::CloseNotification(id)).await;
-
-                        let object_server = conns.notifications.object_server();
-                        let Ok(iface_ref) = object_server
-                            .interface::<_, Notifications>("/org/freedesktop/Notifications")
-                            .await
-                        else {
-                            continue;
-                        };
-                        if let Err(err) =
-                            Notifications::notification_closed(iface_ref.signal_emitter(), id, 3)
-                                .await
-                        {
-                            error!("Failed to signal close notification {}", err);
-                        }
-                    }
-                    Input::Dismissed(id) => {
-                        let object_server = conns.notifications.object_server();
-                        let Ok(iface_ref) = object_server
-                            .interface::<_, Notifications>("/org/freedesktop/Notifications")
-                            .await
-                        else {
-                            continue;
-                        };
-                        if let Err(err) =
-                            Notifications::notification_closed(iface_ref.signal_emitter(), id, 2)
-                                .await
-                        {
-                            error!("Failed to signal dismissed notification {}", err);
-                        }
-                    }
-                    Input::AppletConn(c) => {
-                        let object_server = conns.notifications.object_server();
-                        let Ok(iface_ref) = object_server
-                            .interface::<_, Notifications>("/org/freedesktop/Notifications")
-                            .await
-                        else {
-                            continue;
-                        };
-                        iface_ref.get().await.2.lock().await.push(c);
-                    }
-                    Input::AppletActivated { id, action } => {
-                        if let Err(err) = self
-                            .output
-                            .send(Event::AppletActivated { id, action })
-                            .await
-                        {
-                            tracing::error!(
-                                "Failed to send activation action for {id} to subscription channel {err}"
-                            );
-                        }
-                    }
-                }
-            } else {
-                // The channel was closed, so we are done
-                return;
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub enum Input {
-    Activated {
-        token: String,
-        id: u32,
-        action: String,
-    },
-    AppletActivated {
-        id: u32,
-        action: ActionId,
-    },
     Notification(Notification),
     Replace(Notification),
     CloseNotification(u32),
-    Closed(u32, CloseReason),
-    Dismissed(u32),
+    AppletActivated { id: u32, action: ActionId },
     AppletConn(Connection),
 }
 
+/// What the UI has to act on.
 #[derive(Debug, Clone)]
 pub enum Event {
-    Ready(Sender<Input>),
     Notification(Notification),
     Replace(Notification),
     CloseNotification(u32),
     AppletActivated { id: u32, action: ActionId },
 }
 
-pub fn notifications() -> Subscription<Event> {
-    struct SomeWorker;
+/// Signals the UI asks to have sent. They go out in the order given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signal {
+    Activated {
+        token: Option<String>,
+        id: u32,
+        action: String,
+    },
+    Closed(u32, CloseReason),
+}
 
-    Subscription::run_with(std::any::TypeId::of::<SomeWorker>(), |_| {
-        stream::channel(100, |output| async move {
-            let machine = Machine::<Start>::new(None, output);
+/// Starts the notification server, and the socket for the panel applet, on the
+/// current tokio runtime.
+pub fn start() -> (Receiver<Event>, UnboundedSender<Signal>) {
+    let (events, event_rx) = channel(100);
+    let (signals, signal_rx) = unbounded_channel();
+    tokio::spawn(async move {
+        if let Err(err) = serve(events, signal_rx).await {
+            error!("The notification server stopped: {err}");
+        }
+    });
+    (event_rx, signals)
+}
 
-            if let Ok((waiting, conns)) = machine.exec().await {
-                waiting.exec(conns).await;
-            };
+async fn serve(events: Sender<Event>, mut signals: UnboundedReceiver<Signal>) -> zbus::Result<()> {
+    let (tx, mut rx) = channel(100);
+    let _panel = match applet::setup_panel_conn(tx.clone()).await {
+        Ok(conn) => Some(conn),
+        Err(err) => {
+            error!("Failed to setup panel dbus server {err}");
+            None
+        }
+    };
+    let conn = connect(tx).await?;
+    let server = conn
+        .object_server()
+        .interface::<_, Notifications>(PATH)
+        .await?;
 
-            futures::pending!();
-        })
-    })
+    loop {
+        tokio::select! {
+            input = rx.recv() => {
+                let event = match input {
+                    Some(Input::Notification(n)) => Event::Notification(n),
+                    Some(Input::Replace(n)) => Event::Replace(n),
+                    Some(Input::CloseNotification(id)) => Event::CloseNotification(id),
+                    Some(Input::AppletActivated { id, action }) => {
+                        Event::AppletActivated { id, action }
+                    }
+                    Some(Input::AppletConn(c)) => {
+                        server.get().await.2.lock().await.push(c);
+                        continue;
+                    }
+                    None => return Ok(()),
+                };
+                if events.send(event).await.is_err() {
+                    return Ok(());
+                }
+            }
+            signal = signals.recv() => {
+                let emitter = server.signal_emitter();
+                let sent = match signal {
+                    Some(Signal::Activated { token, id, action }) => {
+                        if let Some(token) = token
+                            && let Err(err) =
+                                Notifications::activation_token(emitter, id, &token).await
+                        {
+                            error!("Failed to signal notification with token {err}");
+                        }
+                        Notifications::action_invoked(emitter, id, &action).await
+                    }
+                    Some(Signal::Closed(id, reason)) => {
+                        Notifications::notification_closed(emitter, id, reason as u32).await
+                    }
+                    None => return Ok(()),
+                };
+                if let Err(err) = sent {
+                    error!("Failed to signal the sender of a notification {err}");
+                }
+            }
+        }
+    }
+}
+
+/// Takes the notification server's name, waiting a moment for it to be freed.
+async fn connect(tx: Sender<Input>) -> zbus::Result<Connection> {
+    for _ in 0..5 {
+        let server = Notifications(
+            tx.clone(),
+            Mutex::new(NonZeroU32::MIN),
+            Mutex::new(Vec::new()),
+        );
+        match ConnectionBuilder::session()
+            .name("org.freedesktop.Notifications")
+            .serve_at(PATH, server)
+            .build()
+            .await
+        {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                error!("Failed to create connection at {PATH}: {err}");
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    Err(zbus::Error::Failure(
+        "Failed to create the dbus server".to_string(),
+    ))
 }
 
 pub struct Notifications(Sender<Input>, Mutex<NonZeroU32>, Mutex<Vec<Connection>>);
@@ -347,7 +213,7 @@ impl Notifications {
         summary: &str,
         body: &str,
         actions: Vec<&str>,
-        hints: HashMap<&str, zbus::zvariant::Value<'_>>,
+        hints: HashMap<&str, zbus::Variant<'_>>,
         expire_timeout: i32,
     ) -> u32 {
         let id = if replaces_id == 0 {

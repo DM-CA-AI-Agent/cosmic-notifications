@@ -1,12 +1,3 @@
-use cosmic::{
-    iced::core::text::Span,
-    iced::{
-        Color, Font,
-        font::{Style, Weight},
-    },
-    theme,
-};
-
 // Handle break lines, etc. in the future
 // Used only in `parse_html` function
 fn _prepare_html(text: &str) -> String {
@@ -19,12 +10,20 @@ fn _prepare_html(text: &str) -> String {
     text.to_owned()
 }
 
-#[derive(Clone, Copy, Default)]
-struct Format {
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    link: bool,
+/// The styles of one run of text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Format {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub link: bool,
+}
+
+/// A run of body text with one style.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub format: Format,
 }
 
 impl Format {
@@ -41,36 +40,15 @@ impl Format {
         }
         self
     }
-
-    fn span(self, content: &str, link_color: Color) -> Span<'static> {
-        let mut font = Font::default();
-        let mut span = Span::new(content.to_owned());
-
-        if self.bold {
-            font.weight = Weight::Bold;
-        }
-        if self.italic {
-            font.style = Style::Italic;
-        }
-        if self.underline {
-            span = span.underline(true);
-        }
-        if self.link {
-            span = span.underline(true).color(link_color);
-        }
-
-        span.font(font)
-    }
 }
 
-pub fn html_to_spans(text: &str) -> Vec<Span<'static>> {
+pub fn html_to_spans(text: &str) -> Vec<Span> {
     let mut buffer = Vec::new();
     let html = _prepare_html(text);
     let dom = tl::parse(&html, tl::ParserOptions::default());
 
     if let Ok(vdom) = dom {
         let parser = vdom.parser();
-        let link_color = theme::active().cosmic().accent_text_color().into();
         let mut nodes: Vec<_> = vdom
             .children()
             .iter()
@@ -91,13 +69,28 @@ pub fn html_to_spans(text: &str) -> Vec<Span<'static>> {
                             .map(|child| (*child, format)),
                     );
                 }
-                Some(tl::Node::Raw(bytes)) => {
-                    buffer.push(format.span(&bytes.as_utf8_str(), link_color));
-                }
+                Some(tl::Node::Raw(bytes)) => buffer.push(Span {
+                    text: bytes.as_utf8_str().into_owned(),
+                    format,
+                }),
                 _ => {}
             }
         }
     }
 
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_tags_combine_and_breaks_become_newlines() {
+        let spans = html_to_spans("a<br/><b>bold <i>both</i></b><script>x</script>");
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(text, "a\nbold bothx");
+        let both = spans.iter().find(|span| span.text == "both").unwrap();
+        assert!(both.format.bold && both.format.italic && !both.format.link);
+    }
 }

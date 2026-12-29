@@ -9,6 +9,7 @@ Build-Depends:
   cargo,
   just,
   libxkbcommon-dev,
+  libfontconfig-dev,
   libwayland-dev,
   pkg-config,
 Standards-Version: 4.3.0
